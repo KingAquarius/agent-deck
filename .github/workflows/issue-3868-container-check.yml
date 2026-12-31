@@ -1,0 +1,46 @@
+name: Issue 3868 isolated Go draft verification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Get pinned public source and tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/issue3868"
+          mkdir -p "$D/src"
+          git clone --depth 1 --single-branch --branch feature/opt-in-real-codex-screen https://github.com/KingAquarius/agent-deck.git "$D/clone"
+          test "$(git -C "$D/clone" rev-parse HEAD)" = 85690470f015b8a9f056b0b84d07dcc9481d8098
+          git -C "$D/clone" archive HEAD | tar -x -C "$D/src"
+          cd "$D"
+          curl -fsSL --retry 2 --max-time 120 https://go.dev/dl/go1.26.12.linux-amd64.tar.gz -o go.tgz
+          curl -fsSL --retry 2 --max-time 120 https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-unknown-linux-musl.tar.gz -o codex.tgz
+          printf '%s\n' '625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f  go.tgz' '5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008  codex.tgz' | sha256sum -c
+          tar -xzf codex.tgz
+          mv codex-x86_64-unknown-linux-musl codex
+          mkdir -p build
+          mv go.tgz codex src build/
+          cat > build/Dockerfile <<'EOF'
+          FROM ubuntu:24.04
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends tmux git ca-certificates gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+          ADD go.tgz /usr/local/
+          COPY codex /usr/local/bin/codex
+          RUN chmod 755 /usr/local/bin/codex && useradd -m -s /bin/bash tester
+          ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin GOTOOLCHAIN=local HOME=/home/tester
+          COPY --chown=tester:tester src /src
+          USER tester
+          WORKDIR /src
+          RUN go vet ./internal/tmux && go test -c -o /home/tester/tmux.test ./internal/tmux
+          EOF
+          docker build --progress=plain -t local/issue3868:check "$D/build"
+      - name: Execute tests in disposable networkless containers
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --init --network none --workdir /src/internal/tmux local/issue3868:check /home/tester/tmux.test -test.v -test.run '^TestCodexRealScreen$' -test.timeout 60s
+          docker run --rm --init --network none --workdir /src/internal/tmux -e AGENTDECK_REAL_CODEX=1 local/issue3868:check /home/tester/tmux.test -test.v -test.run '^TestCodexRealScreen$' -test.timeout 60s
