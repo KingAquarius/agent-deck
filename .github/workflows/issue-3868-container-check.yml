@@ -1,11 +1,11 @@
-name: Issue 3868 isolated Go draft verification
+name: Issue 3868 two-version isolated screen verification
 on:
   workflow_dispatch:
     inputs:
       commit:
         description: Exact current commit SHA of the test branch
         required: true
-        default: "aee94c9290ad4551efad741142d49f7a010d8941"
+        default: "9b4781cfc613d299b90b426b524f0efd218adc14"
 permissions:
   contents: read
 jobs:
@@ -28,17 +28,21 @@ jobs:
           cd "$D"
           curl -fsSL --retry 2 --max-time 120 https://go.dev/dl/go1.26.12.linux-amd64.tar.gz -o go.tgz
           curl -fsSL --retry 2 --max-time 120 https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-unknown-linux-musl.tar.gz -o codex.tgz
-          printf '%s\n' '625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f  go.tgz' '5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008  codex.tgz' | sha256sum -c
+          curl -fsSL --retry 2 --max-time 120 https://github.com/openai/codex/releases/download/rust-v0.177.1/codex-x86_64-unknown-linux-musl.tar.gz -o codex-old.tgz
+          printf '%s\n' '625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f  go.tgz' '5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008  codex.tgz' '0304e5c3ff83b47a2aa6ba64799b9c5fcbb94ade19c6129afa10b64900e154d5  codex-old.tgz' | sha256sum -c
           tar -xzf codex.tgz
           mv codex-x86_64-unknown-linux-musl codex
-          mkdir -p build
+          tar -xzf codex-old.tgz
+          mkdir -p build/older
+          mv codex-x86_64-unknown-linux-musl build/older/codex
           mv go.tgz codex src build/
           cat > build/Dockerfile <<'EOF'
           FROM ubuntu:24.04
           RUN apt-get update -qq && apt-get install -y --no-install-recommends tmux git ca-certificates gcc libc6-dev && rm -rf /var/lib/apt/lists/*
           ADD go.tgz /usr/local/
           COPY codex /usr/local/bin/codex
-          RUN chmod 755 /usr/local/bin/codex && useradd -m -s /bin/bash tester
+          COPY older/codex /opt/codex-0.177.1/codex
+          RUN chmod 755 /usr/local/bin/codex /opt/codex-0.177.1/codex && useradd -m -s /bin/bash tester
           ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin GOTOOLCHAIN=local HOME=/home/tester
           COPY --chown=tester:tester src /src
           USER tester
@@ -52,3 +56,41 @@ jobs:
           set -euo pipefail
           docker run --rm --init --network none --workdir /src/internal/tmux local/issue3868:check /home/tester/tmux.test -test.v -test.run '^TestCodexRealScreen$' -test.timeout 180s
           docker run --rm --init --network none --workdir /src/internal/tmux -e AGENTDECK_REAL_CODEX=1 local/issue3868:check /home/tester/tmux.test -test.v -test.run '^TestCodexRealScreen$' -test.timeout 180s
+          docker run --rm --init --network none --workdir /src/internal/tmux -e AGENTDECK_REAL_CODEX=1 -e PATH=/opt/codex-0.177.1:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin local/issue3868:check /home/tester/tmux.test -test.v -test.run '^TestCodexRealScreen$' -test.timeout 180s
+      - name: Verify cleanup after forcibly terminating the test process
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --init --network none --workdir /src/internal/tmux -e AGENTDECK_REAL_CODEX=1 local/issue3868:check /bin/bash -c '
+            set -euo pipefail
+            /home/tester/tmux.test -test.v -test.run "^TestCodexRealScreen$/^120x32$/^answering$" -test.timeout 180s &
+            testpid=$!
+            found=0
+            for i in $(seq 1 400); do
+              for socket in /tmp/ad-rc-*/tmux.sock; do
+                [[ -S "$socket" ]] || continue
+                read -r server pane command < <(tmux -S "$socket" display-message -p -t codex:0.0 "#{pid} #{pane_pid} #{pane_current_command}") || continue
+                if [[ "$command" == "codex" && "$server" =~ ^[0-9]+$ && "$pane" =~ ^[0-9]+$ ]]; then
+                  root=${socket%/tmux.sock}
+                  found=1
+                  break 2
+                fi
+              done
+              kill -0 "$testpid" 2>/dev/null || break
+              sleep 0.05
+            done
+            [[ "$found" == 1 ]] || { echo "Could not observe a live disposable Codex pane"; exit 1; }
+            echo "Observed isolated server $server, Codex $pane and temporary directory $root"
+            kill -KILL "$testpid"
+            wait "$testpid" || test "$?" = 137
+            for i in $(seq 1 100); do
+              if [[ ! -d "$root" ]] && ! kill -0 "$server" 2>/dev/null && ! kill -0 "$pane" 2>/dev/null; then
+                echo "PASS: server, Codex process and private fixture directory gone after hard stop"
+                exit 0
+              fi
+              sleep 0.1
+            done
+            echo "Cleanup did not finish within 10 seconds"
+            exit 1
+          '
+
