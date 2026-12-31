@@ -1,0 +1,130 @@
+name: Issue 3868 contributor readiness
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Clone exact public contribution and prepare tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/issue3868-ready"
+          mkdir -p "$D/tools"
+          git clone --no-tags --depth 20 --single-branch --branch feature/opt-in-real-codex-screen https://github.com/KingAquarius/agent-deck.git "$D/repo"
+          cd "$D/repo"
+          test "$(git rev-parse HEAD)" = aee94c9290ad4551efad741142d49f7a010d8941
+          git fetch --no-tags --depth 1 https://github.com/asheshgoplani/agent-deck.git 07e5db03b38b4466aae2db09b7dbe70499fc41ba:refs/remotes/upstream/base-3868
+          test "$(git merge-base HEAD refs/remotes/upstream/base-3868)" = 07e5db03b38b4466aae2db09b7dbe70499fc41ba
+          test "$(git diff --name-only refs/remotes/upstream/base-3868...HEAD)" = internal/tmux/codex_real_screen_test.go
+          git diff --check refs/remotes/upstream/base-3868...HEAD
+          cd "$D/tools"
+          curl -fsSL --retry 2 --max-time 120 https://go.dev/dl/go1.26.12.linux-amd64.tar.gz -o go.tgz
+          printf '%s\n' '625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f  go.tgz' | sha256sum -c
+          tar -xzf go.tgz
+          curl -fsSL --retry 2 --max-time 120 https://github.com/golangci/golangci-lint/releases/download/v2.14.0/golangci-lint-2.14.0-linux-amd64.tar.gz -o golangci-lint-2.14.0-linux-amd64.tar.gz
+          curl -fsSL --retry 2 --max-time 120 https://github.com/golangci/golangci-lint/releases/download/v2.14.0/golangci-lint-2.14.0-checksums.txt -o checksums.txt
+          grep '  golangci-lint-2.14.0-linux-amd64.tar.gz$' checksums.txt | sha256sum -c
+          tar -xzf golangci-lint-2.14.0-linux-amd64.tar.gz
+          echo "$D/tools/go/bin" >> "$GITHUB_PATH"
+          echo "$D/tools/golangci-lint-2.14.0-linux-amd64" >> "$GITHUB_PATH"
+      - name: Run repository contributor readiness kit
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+          BASE_REF: refs/remotes/upstream/base-3868
+          LINKED_ISSUE: "3868"
+          PR_TITLE: "test: opt-in real Codex screen probe"
+          SELF_CHECK_IMAGE: golang:1.26.12
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/issue3868-ready"
+          cd "$D/repo"
+          go version
+          golangci-lint version
+          node --version
+          mkdir -p .pr-ready
+          cat > .pr-ready/self-review.md <<'REVIEW'
+          Reviewed head: aee94c9290ad4551efad741142d49f7a010d8941
+          
+          ## Correctness
+          Reviewed the entire single-file diff to the original upstream base. TestCodexRealScreen exercises clean isolated processes for all three sizes and five states, including independently observed screen text before using the actual reader. No production call site, profile, or display truncation is changed, so there are no sibling fixes or profile locks to modify. The mock response is released on both the successful path and cleanup; cleanup kills only the test socket's tmux server, releases and closes the HTTP server (waiting for handlers), and removes only its own fresh directory.
+          
+          ## Tests
+          The opt-in test itself proves real CLI renderer behavior: public run 52906435507, head aee94c9290ad4551efad741142d49f7a010d8941, 13 passes and 2 scoped reader mismatch skips, plus opt-out skip. The skipped assertion is deliberately restricted to the exact observed 0.180.0 arrow/no-footer/missing-final-row reading. The maintainer confirmed the fault and asked to leave this skip. The earlier failing run 52905827367 proved the mismatch; the new test uses an explicitly framed paste to resolve the separate fixture submit race. The full touched-package suite must still pass the actual pr-ready container step before requesting formal review.
+          
+          ## Security
+          The test explicitly opts in, reads only executable locations and the opt-in flag, starts the installed CLI in a disposable home, project and CODEX_HOME using read-only sandbox and no auth. Child environment is an allowlist without user tokens or MCP setup, loopback HTTP proxy refuses forwarding external requests, mock only accepts /v1/models and /v1/responses, request draining is bounded, and the successful opt-in run uses Docker --network none. The external fixture invokes no real model or account. The command timeout, polling deadline, dedicated socket and t.Cleanup keep resources bounded; no real user files are selected. For absolute network isolation the documented invocation is in a disposable container.
+          
+          ## Scope
+          Only internal/tmux/codex_real_screen_test.go is changed. This is the agreed test-only task in issue #3868, not the reader fix or any CI/workflow change.
+          
+          ## Docs
+          The opt-in invocation and container requirement are documented in the file's opening comment. No user-facing behavior, public CLI flags or configuration keys change. CHANGELOG.md is untouched.
+          
+          ## Generated files
+          The diff is only the Go source test; no logs, captures, configuration, binaries, cache, .pr-ready files or workflow changes are in the contribution branch. Public logs are linked separately.
+          
+          Verdict: ready
+          REVIEW
+          cat > "$D/pr-body.md" <<'BODY'
+          ## What problem does this solve?
+          
+          Refs #3868. Saved/drawn Codex screens can drift from the installed CLI, leaving Agent Deck's pane readers untested against current layouts. Add an opt-in probe that captures real screens without an account.
+          
+          ## Why this change
+          
+          The test uses the installed Codex and tmux binaries; a fresh home, CODEX_HOME, project and dedicated socket per state/size; an explicit child-environment allowlist; a loopback-only mock Responses provider; and bounded polling on actual drawn text rather than the reader under test. It holds a local SSE response open for the busy screen, then releases it. It captures the whole pane at 120x32, 60x32 and 120x50 across empty, answering, short unsent draft, long paste, and 30-line unsent draft cases. The helper waits up to 15 seconds for individual commands. No production reader, dependency, upstream CI workflow or send behavior is changed.
+          
+          ## User impact
+          
+          None, internal only. The test skips unless AGENTDECK_REAL_CODEX=1 and both executables are installed; run the opt-in probe in a disposable container.
+          
+          ## Evidence
+          
+          - [Network-isolated Docker run](https://github.com/KingAquarius/agent-deck/actions/runs/52906435507) for head aee94c9290ad4551efad741142d49f7a010d8941: container Go vet and test binary compilation succeeded. Codex CLI 0.180.0 and tmux 3.4; unset opt-in SKIP/PASS; enabled PASS in 9.97 seconds, 13 passing state checks and 2 specific reader mismatch SKIPs.
+          - Empty, answering, short unsent draft and the 4096-character paste label passed at all three sizes. At 120x50 all 30 multiline draft rows were visible and the input-reader check passed. The held response was a local deterministic fixture (not a live model call); the real pane displayed the busy state and "OK (local fixture)" before returning to the composer. No real account or API key supplied.
+          - **Observed reader fault:** at 120x32 and 60x32, the visible scrolled multiline composer contains rows 12–30 and an up-arrow on the first visible row, without a model/footer. The existing CodexComposerInput returns rows 12–29, includes the arrow as text, and loses visible row 30. The test only skips the observed 0.180.0 no-footer/arrow/omitted-final-row result, preserving the full actual capture, per [maintainer review](https://github.com/asheshgoplani/agent-deck/pull/3869#issuecomment-8244951322). No production changes. See the [detailed report](https://github.com/asheshgoplani/agent-deck/pull/3869#issuecomment-8244999191) and actual complete logs.
+          - [Prior expanded run](https://github.com/KingAquarius/agent-deck/actions/runs/52905827367) exposed a test input burst/newline issue and a total timeout; bracketed paste then separate Enter resolved it. The earlier isolated proof of the empty composer is [here](https://github.com/KingAquarius/agent-deck/actions/runs/52898114954).
+          
+          ## AI disclosure
+          
+          - [ ] Human-written
+          - [ ] AI-assisted (I directed and reviewed it)
+          - [x] AI-authored (a model wrote most of it)
+          
+          **Model(s), if AI helped:** unsure (OpenAI Dot).
+          
+          **Prompt / session log (optional):** Public task and validation links above; no private prompts shared.
+          
+          ## What actually bothered you
+          
+          After the independent reproduction in #3845, the maintainer offered a Go or docs contribution and the human contributor chose Go. We agreed to add the opt-in screen probe in #3868 because saved screens can diverge from the installed renderer.
+          
+          ## Checklist
+          
+          - [x] Targeted diff: one problem, no unrelated changes
+          - [x] Tests added or updated for new behavior
+          - [ ] Test suite passes sandboxed, inside a container: broader make pr-ready run pending
+          - [ ] If this touches a hot path: before/after timing evidence included (not applicable; tests only)
+          - [x] CHANGELOG.md untouched
+          - [x] AI-assisted? Disclosed above, with validation evidence
+          - [x] "Allow edits from maintainers" is enabled
+          BODY
+          set +e
+          make pr-ready PR_BODY="$D/pr-body.md"
+          rc=$?
+          set -e
+          cat .pr-ready/results.tsv
+          if [ "$rc" != 0 ]; then
+            for f in .pr-ready/logs/*.log; do echo "=== $(basename "$f") ==="; tail -n 30 "$f"; done
+            exit "$rc"
+          fi
+          sed -i 's/^- \[ \] Test suite passes sandboxed, inside a container: broader make pr-ready run pending/- [x] Test suite passes sandboxed, inside a container: make pr-ready passed/' "$D/pr-body.md"
+          node .github/scripts/pr-check.mjs check-body "$D/pr-body.md"
+          echo '== BEGIN GENERATED PR BODY =='
+          cat "$D/pr-body.md"
+          echo '== END GENERATED PR BODY =='
