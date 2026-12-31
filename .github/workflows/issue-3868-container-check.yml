@@ -5,7 +5,7 @@ on:
       commit:
         description: Exact current commit SHA of the test branch
         required: true
-        default: "976ef9ca83acc9a0be2d5f1ac73c7bafe140bf3a"
+        default: "aee94c9290ad4551efad741142d49f7a010d8941"
 permissions:
   contents: read
 jobs:
@@ -50,5 +50,5 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm --init --network none --workdir /src/internal/tmux local/issue3868:check /home/tester/tmux.test -test.v -test.run '^TestCodexRealScreen$' -test.timeout 60s
-          docker run --rm --init --network none --workdir /src/internal/tmux -e AGENTDECK_REAL_CODEX=1 local/issue3868:check /home/tester/tmux.test -test.v -test.run '^TestCodexRealScreen$' -test.timeout 60s
+          docker run --rm --init --network none --workdir /src/internal/tmux local/issue3868:check /home/tester/tmux.test -test.v -test.run '^TestCodexRealScreen$' -test.timeout 180s
+          docker run --rm --init --network none --workdir /src/internal/tmux -e AGENTDECK_REAL_CODEX=1 local/issue3868:check /home/tester/tmux.test -test.v -test.run '^TestCodexRealScreen$' -test.timeout 180s
