@@ -5,7 +5,7 @@ on:
       commit:
         description: Exact current commit SHA of the test branch
         required: true
-        default: "9b4781cfc613d299b90b426b524f0efd218adc14"
+        default: "1a6da53175fad61701d1eb8112375ba3aeeaf2b4"
 permissions:
   contents: read
 jobs:
@@ -38,7 +38,7 @@ jobs:
           mv go.tgz codex src build/
           cat > build/Dockerfile <<'EOF'
           FROM ubuntu:24.04
-          RUN apt-get update -qq && apt-get install -y --no-install-recommends tmux git ca-certificates gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends tmux git ca-certificates gcc libc6-dev util-linux && rm -rf /var/lib/apt/lists/*
           ADD go.tgz /usr/local/
           COPY codex /usr/local/bin/codex
           COPY older/codex /opt/codex-0.177.1/codex
@@ -93,4 +93,40 @@ jobs:
             echo "Cleanup did not finish within 10 seconds"
             exit 1
           '
-
+      - name: Verify cleanup after a Ctrl-C process-group signal
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --init --network none --workdir /src/internal/tmux -e AGENTDECK_REAL_CODEX=1 local/issue3868:check /bin/bash -c '
+            set -euo pipefail
+            env --default-signal=INT,QUIT setsid /home/tester/tmux.test -test.v -test.run "^TestCodexRealScreen$/^120x32$/^answering$" -test.timeout 180s &
+            testpid=$!
+            found=0
+            for i in $(seq 1 400); do
+              for socket in /tmp/ad-rc-*/tmux.sock; do
+                [[ -S "$socket" ]] || continue
+                read -r server pane command < <(tmux -S "$socket" display-message -p -t codex:0.0 "#{pid} #{pane_pid} #{pane_current_command}") || continue
+                if [[ "$command" == "codex" && "$server" =~ ^[0-9]+$ && "$pane" =~ ^[0-9]+$ ]]; then
+                  root=${socket%/tmux.sock}
+                  found=1
+                  break 2
+                fi
+              done
+              kill -0 "$testpid" 2>/dev/null || break
+              sleep 0.05
+            done
+            [[ "$found" == 1 ]] || { echo "Could not observe a live disposable Codex pane"; exit 1; }
+            echo "Observed isolated server $server, Codex $pane and temporary directory $root"
+            kill -0 -- "-$testpid"
+            kill -INT -- "-$testpid"
+            rc=0; wait "$testpid" || rc=$?; [[ "$rc" == 130 ]]
+            for i in $(seq 1 100); do
+              if [[ ! -d "$root" ]] && ! kill -0 "$server" 2>/dev/null && ! kill -0 "$pane" 2>/dev/null; then
+                echo "PASS: server, Codex process and private fixture directory gone after process-group SIGINT"
+                exit 0
+              fi
+              sleep 0.1
+            done
+            echo "Cleanup did not finish within 10 seconds"
+            exit 1
+          '
