@@ -1,0 +1,133 @@
+name: Agent Deck issue 3845 reproduction (offline fixture)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Fetch pinned public CLI release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/repro3845"
+          mkdir -p "$B/bin" "$B/downloads"
+          cd "$B/downloads"
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 -o deck.tgz https://github.com/asheshgoplani/agent-deck/releases/download/v1.16.48/agent-deck_1.16.48_linux_amd64.tar.gz
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 -o codex.tgz https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-unknown-linux-musl.tar.gz
+          printf '%s\n' '7e104a51175ca2b2ded890e1d71e3ec507617bf88b3f93bfc047de9f7b3081be  deck.tgz' '5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008  codex.tgz' | sha256sum -c
+          tar -xzf deck.tgz
+          tar -xzf codex.tgz
+          install -m 755 "$(find . -type f -name agent-deck -print -quit)" "$B/bin/agent-deck"
+          install -m 755 "$(find . -type f -name codex-x86_64-unknown-linux-musl -print -quit)" "$B/bin/codex"
+          if ! command -v tmux; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends tmux
+          fi
+      - name: Run real CLI against loopback-only mock provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/repro3845"
+          cat > "$B/mock.py" <<'PY'
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          import json, itertools
+          counter=itertools.count(1)
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  data=json.dumps({'object':'list','data':[{'id':'mock-test-model','object':'model'}]}).encode()
+                  self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+              def do_POST(self):
+                  n=int(self.headers.get('Content-Length','0'))
+                  req=json.loads(self.rfile.read(n))
+                  seq=next(counter); rid=f'resp_fixture_{seq}'; mid=f'msg_fixture_{seq}'
+                  print(f'fixture request {seq} {self.path} bytes={n}',flush=True)
+                  msg={'type':'message','role':'assistant','id':mid,'content':[{'type':'output_text','text':'OK (local fixture)'}]}
+                  events=[{'type':'response.created','response':{'id':rid}},{'type':'response.output_item.added','item':{**msg,'content':[]}},{'type':'response.output_text.delta','delta':'OK (local fixture)'},{'type':'response.output_item.done','item':msg},{'type':'response.completed','response':{'id':rid,'usage':{'input_tokens':0,'input_tokens_details':None,'output_tokens':0,'output_tokens_details':None,'total_tokens':0}}}]
+                  data=''.join(f"event: {v['type']}\ndata: {json.dumps(v)}\n\n" for v in events).encode()
+                  self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+              def log_message(self,*args): pass
+          ThreadingHTTPServer(('127.0.0.1',18741),Handler).serve_forever()
+          PY
+          env -i PATH=/usr/bin:/bin HOME="$B" python3 -u "$B/mock.py" > "$B/mock.log" 2>&1 &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          for i in {1..20}; do
+            if curl -fsS --max-time 2 http://127.0.0.1:18741/v1/models >/dev/null; then break; fi
+            sleep 1
+          done
+          cat > "$B/test.sh" <<'SH'
+          #!/bin/bash
+          set -u
+          cd "$HOME/proj"
+          uname -srm
+          grep PRETTY_NAME /etc/os-release
+          codex --version
+          tmux -V
+          agent-deck version
+          python3 -c 'import sys; sys.stdout.write((("x"*99+"\n")*10486)[:1048576]+"y")' > big.txt
+          wc -c big.txt
+          call() { printf '\n$'; printf ' %q' "$@"; printf '\n'; timeout 65 "$@"; result=$?; printf 'exit=%s\n' "$result"; return 0; }
+          trap 'tmux -L agentdeck-test kill-server 2>/dev/null || true' EXIT
+          call agent-deck launch -t big -c codex --tmux-socket agentdeck-test "$HOME/proj"
+          pane=$(tmux -L agentdeck-test list-panes -a -F '#{pane_id}' | head -n1)
+          if [ -z "$pane" ]; then echo 'No test pane created'; exit 1; fi
+          tmux -L agentdeck-test resize-window -t "$pane" -x "$1" -y 32
+          capture() {
+            pane=$(tmux -L agentdeck-test list-panes -a -F '#{pane_id}' | head -n1)
+            if [ -z "$pane" ]; then echo '[no live pane]'; return; fi
+            echo "Pane size $(tmux -L agentdeck-test display-message -p -t "$pane" '#{pane_width}x#{pane_height}')"
+            tmux -L agentdeck-test capture-pane -p -t "$pane" | tail -n 15
+          }
+          sleep 5
+          call agent-deck session send big 'Reply with OK only.'
+          sleep 5
+          echo 'Initial small send pane:'
+          capture
+          call agent-deck session send --message-file big.txt big
+          sleep 2
+          echo 'Pane after oversized send:'
+          capture
+          call agent-deck session send big 'Reply with OK only.'
+          sleep 3
+          echo 'Pane after next small send:'
+          capture
+          call agent-deck session restart big --force
+          sleep 5
+          pane=$(tmux -L agentdeck-test list-panes -a -F '#{pane_id}' | head -n1)
+          if [ -n "$pane" ]; then tmux -L agentdeck-test resize-window -t "$pane" -x "$1" -y 32; fi
+          call agent-deck session send big 'Reply with OK only.'
+          sleep 3
+          echo 'Pane after restart and small send:'
+          capture
+          SH
+          for width in 120 60; do
+            D="$B/test-$width"
+            mkdir -p "$D"/{.codex,.config,.cache,.local/share,proj,tmp,runtime,tmux}
+            chmod 700 "$D/runtime" "$D/tmux"
+            cat > "$D/.codex/config.toml" <<EOF
+          model = "mock-test-model"
+          model_provider = "mock-local"
+          model_reasoning_effort = "low"
+          approval_policy = "never"
+          sandbox_mode = "read-only"
+          web_search = "disabled"
+          [model_providers.mock-local]
+          name = "Local test fixture (no API credits)"
+          base_url = "http://127.0.0.1:18741/v1"
+          wire_api = "responses"
+          requires_openai_auth = false
+          supports_websockets = false
+          [features]
+          analytics = false
+          [projects."$D/proj"]
+          trust_level = "trusted"
+          EOF
+            echo "::group::Width $width"
+            env -i HOME="$D" CODEX_HOME="$D/.codex" XDG_CONFIG_HOME="$D/.config" XDG_DATA_HOME="$D/.local/share" XDG_CACHE_HOME="$D/.cache" XDG_RUNTIME_DIR="$D/runtime" TMUX_TMPDIR="$D/tmux" TMPDIR="$D/tmp" PATH="$B/bin:/usr/bin:/bin" TERM=xterm-256color LANG=C.UTF-8 bash "$B/test.sh" "$width" || printf 'Test failed at width %s\n' "$width"
+            echo "::endgroup::"
+          done
+          echo 'Mock requests (counts and byte sizes only):'
+          cat "$B/mock.log"
