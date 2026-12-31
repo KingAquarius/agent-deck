@@ -1,6 +1,11 @@
 name: Issue 3868 isolated Go draft verification
 on:
   workflow_dispatch:
+    inputs:
+      commit:
+        description: Exact current commit SHA of the test branch
+        required: true
+        default: "976ef9ca83acc9a0be2d5f1ac73c7bafe140bf3a"
 permissions:
   contents: read
 jobs:
@@ -10,12 +15,15 @@ jobs:
     steps:
       - name: Get pinned public source and tools
         shell: bash
+        env:
+          TEST_COMMIT: ${{ inputs.commit }}
         run: |
           set -euo pipefail
           D="$RUNNER_TEMP/issue3868"
           mkdir -p "$D/src"
           git clone --depth 1 --single-branch --branch feature/opt-in-real-codex-screen https://github.com/KingAquarius/agent-deck.git "$D/clone"
-          test "$(git -C "$D/clone" rev-parse HEAD)" = 85690470f015b8a9f056b0b84d07dcc9481d8098
+          [[ "$TEST_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C "$D/clone" rev-parse HEAD)" = "$TEST_COMMIT"
           git -C "$D/clone" archive HEAD | tar -x -C "$D/src"
           cd "$D"
           curl -fsSL --retry 2 --max-time 120 https://go.dev/dl/go1.26.12.linux-amd64.tar.gz -o go.tgz
